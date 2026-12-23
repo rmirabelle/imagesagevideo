@@ -55,7 +55,7 @@ input[type="checkbox"]:checked::before { transform: scale(1); }
 input[type="checkbox"]:disabled { opacity: .5; cursor: default; }
 input[type="checkbox"]:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 1px; }
 
-input[type="text"], input[type="number"], textarea {
+input[type="text"], input[type="number"], textarea, select {
   min-width: 0;
   padding: 6px 9px;
   border: 1px solid #454a5a;
@@ -64,7 +64,7 @@ input[type="text"], input[type="number"], textarea {
   background: #1d2029;
   user-select: text;
 }
-input[type="text"]:focus, input[type="number"]:focus, textarea:focus { border-color: var(--accent); }
+input[type="text"]:focus, input[type="number"]:focus, textarea:focus, select:focus { border-color: var(--accent); }
 textarea { width: 100%; resize: vertical; line-height: 1.45; }
 
 *::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -377,17 +377,21 @@ textarea { width: 100%; resize: vertical; line-height: 1.45; }
 .file-row { display: grid; grid-template-columns: 124px 1fr auto; align-items: center; gap: 8px; }
 .file-row.with-strength { grid-template-columns: 124px 1fr 70px auto; }
 .file-row > span { color: var(--muted); font-size: 12px; }
-.file-row input[type="text"] { font-size: 12px; }
+.file-row input[type="text"], .file-row select { font-size: 12px; }
+.model-choice { display: flex; gap: 6px; }
+.model-choice .button { flex: 1; justify-content: center; }
 
 /* The LoRA list: one row for the two files of a LoRA */
 .lora-list { display: grid; gap: 6px; }
 .lora-row { display: grid; grid-template-columns: 20px 1fr auto; align-items: center; gap: 8px; padding: 6px 8px 6px 4px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel-raised); }
+.lora-row.single { grid-template-columns: 1fr auto; padding-left: 8px; }
 .lora-row.dragging { border-color: var(--accent); background: #353a49; }
 .lora-grip { height: 100%; display: grid; place-items: center; padding: 0; color: var(--muted); background: transparent; cursor: grab; touch-action: none; }
 .lora-grip:hover, .lora-row.dragging .lora-grip { color: #eceef2; }
 .lora-row.dragging .lora-grip { cursor: grabbing; }
 .lora-files { min-width: 0; display: grid; gap: 4px; }
 .lora-file { display: grid; grid-template-columns: auto 34px 1fr 70px; align-items: center; gap: 8px; font-size: 12px; }
+.lora-file.single { grid-template-columns: auto 1fr 70px; }
 .lora-file.off b, .lora-file.off span, .lora-file.off .strength-input { opacity: .45; }
 .lora-file.off span { text-decoration: line-through; }
 .strength-input { min-width: 0; font-size: 12px; }

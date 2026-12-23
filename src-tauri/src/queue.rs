@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     crypto, document,
-    engine::{self, Engine, Step, VIDEO_STEPS},
+    engine::{self, Engine, ModelKind, Step},
     files, last_frame, settings, tray, webm,
 };
 
@@ -149,6 +149,9 @@ impl LayerJob {
 #[serde(rename_all = "camelCase")]
 pub struct Job {
     output_dir: String,
+    /// The video model that the job's clips are made with.
+    #[serde(default)]
+    model: ModelKind,
     layers: Vec<LayerJob>,
     /// A job list from before version 0.6 had one document for all its layers. `restore` moves these values to the layers.
     #[serde(default, skip_serializing)]
@@ -545,14 +548,14 @@ pub fn queue_get(queue: State<'_, Queue>) -> Snapshot {
 }
 
 /// Reads the documents of a start request and makes the job's layers, in the request's order: the order of the window's list.
-fn layer_jobs(request: &[StartLayer], clips: usize) -> Result<Vec<LayerJob>, String> {
+fn layer_jobs(request: &[StartLayer], clips: usize, side_multiple: u32) -> Result<Vec<LayerJob>, String> {
     let mut documents: Vec<(&str, Vec<document::LayerRef>, (u32, u32))> = Vec::new();
     let mut jobs: Vec<LayerJob> = Vec::new();
     for asked in request {
         if !documents.iter().any(|(document, _, _)| *document == asked.document) {
             let path = Path::new(&asked.document);
             let layers = document::read_layers(path)?;
-            let size = document::document_clip_size(path, &layers)?;
+            let size = document::document_clip_size(path, &layers, side_multiple)?;
             documents.push((&asked.document, layers, size));
         }
         let Some((_, layers, (clip_width, clip_height))) = documents.iter().find(|(document, _, _)| *document == asked.document) else { continue };
@@ -586,13 +589,17 @@ fn layer_jobs(request: &[StartLayer], clips: usize) -> Result<Vec<LayerJob>, Str
  */
 #[tauri::command]
 pub async fn queue_start(app: AppHandle, queue: State<'_, Queue>, engine: State<'_, Engine>, request: StartRequest) -> Result<(), String> {
-    let missing = settings::load(&app).files.missing();
+    let loaded = settings::load(&app);
+    let active = loaded.active_files();
+    let missing = active.missing();
     if !missing.is_empty() {
-        return Err(format!("Choose the Wan 2.2 {} in Settings.", missing.join(", ")));
+        return Err(format!("Choose the {} {} in Settings.", active.model_name(), missing.join(", ")));
     }
+    let model = loaded.model;
+    let side_multiple = active.size_multiple();
     let clips = request.clips.clamp(1, MAX_CLIPS_PER_LAYER);
     let asked = request.layers;
-    let jobs = tauri::async_runtime::spawn_blocking(move || layer_jobs(&asked, clips))
+    let jobs = tauri::async_runtime::spawn_blocking(move || layer_jobs(&asked, clips, side_multiple))
         .await
         .map_err(|error| format!("Reading the document stopped unexpectedly: {error}"))??;
     if jobs.is_empty() {
@@ -602,6 +609,9 @@ pub async fn queue_start(app: AppHandle, queue: State<'_, Queue>, engine: State<
     saved.clips_per_layer = clips;
     let mut inner = queue.lock();
     if let Some(job) = inner.job.as_mut() {
+        if job.model != model {
+            return Err(format!("The job in the list uses {}. Clear the job before you make clips with {}.", job.model.name(), model.name()));
+        }
         job.layers.extend(jobs);
         job.give_ids();
         settings::save(&app, &saved)?;
@@ -619,7 +629,7 @@ pub async fn queue_start(app: AppHandle, queue: State<'_, Queue>, engine: State<
         return Err("Choose the folder for the videos first.".into());
     }
     std::fs::create_dir_all(&output).map_err(|error| format!("Could not use the folder {}: {error}", output.display()))?;
-    let mut job = Job { output_dir: output.to_string_lossy().into_owned(), layers: jobs, document: String::new(), clip_width: 0, clip_height: 0 };
+    let mut job = Job { output_dir: output.to_string_lossy().into_owned(), model, layers: jobs, document: String::new(), clip_width: 0, clip_height: 0 };
     job.give_ids();
     saved.output_dir = job.output_dir.clone();
     settings::save(&app, &saved)?;
@@ -670,6 +680,12 @@ pub fn pause(app: &AppHandle, queue: &Queue, engine: &Engine) {
 pub fn resume(app: &AppHandle, queue: &Queue, engine: &Engine) {
     let mut inner = queue.lock();
     if inner.state == RunState::Running {
+        return;
+    }
+    let active = settings::load(app).active_files();
+    if let Some(model) = inner.job.as_ref().map(|job| job.model).filter(|model| *model != active.kind()) {
+        inner.error = Some(format!("The job in the list uses {}. Switch Settings back to it, or clear the job, to go on.", model.name()));
+        publish(app, &inner);
         return;
     }
     let Some(job) = inner.job.as_mut() else { return };
@@ -811,11 +827,16 @@ pub fn queue_move_layer(app: AppHandle, queue: State<'_, Queue>, from: usize, to
  */
 #[tauri::command]
 pub fn queue_new_pass(app: AppHandle, queue: State<'_, Queue>, engine: State<'_, Engine>, layer: usize) -> Result<(), String> {
-    let missing = settings::load(&app).files.missing();
+    let loaded = settings::load(&app);
+    let active = loaded.active_files();
+    let missing = active.missing();
     if !missing.is_empty() {
-        return Err(format!("Choose the Wan 2.2 {} in Settings.", missing.join(", ")));
+        return Err(format!("Choose the {} {} in Settings.", active.model_name(), missing.join(", ")));
     }
     let mut inner = queue.lock();
+    if inner.job.as_ref().is_some_and(|job| job.model != loaded.model) {
+        return Err(format!("The job in the list uses {}. Clear the job before you make clips with {}.", inner.job.as_ref().map(|job| job.model.name()).unwrap_or_default(), loaded.model.name()));
+    }
     if !inner.job.as_mut().is_some_and(|job| job.new_pass(layer)) {
         return Err("This layer has no finished video.".into());
     }
@@ -930,13 +951,13 @@ async fn run(app: AppHandle, queue: Queue, engine: Engine, generation: u64) {
                 let job = inner.job.as_mut()?;
                 let (layer, clip) = job.next_pending()?;
                 job.layers[layer].clips[clip].status = ClipStatus::Running;
-                let work = (job.layers[layer].id, clip, job.layers[layer].clone(), job.output_dir.clone());
+                let work = (job.layers[layer].id, clip, job.layers[layer].clone(), job.output_dir.clone(), job.model);
                 inner.current = Some(Current { layer, clip, stage: "preparing", progress: 0.0 });
                 Some(work)
             });
             let Some(next) = next else { return };
-            let Some((id, clip, layer_job, output_dir)) = next else { break };
-            let made = make_one(&app, &queue, &engine, generation, &output_dir, &layer_job, clip, &mut picture).await;
+            let Some((id, clip, layer_job, output_dir, model)) = next else { break };
+            let made = make_one(&app, &queue, &engine, generation, &output_dir, &layer_job, clip, model, &mut picture).await;
             failures_in_a_row = if made.is_ok() { 0 } else { failures_in_a_row + 1 };
             let stop = failures_in_a_row >= MAX_FAILURES_IN_A_ROW;
             let updated = update(&app, &queue, generation, true, |inner| {
@@ -1076,6 +1097,7 @@ async fn make_one(
     output_dir: &str,
     layer_job: &LayerJob,
     clip: usize,
+    model: ModelKind,
     picture: &mut Option<(u64, String)>,
 ) -> Result<String, String> {
     let id = layer_job.id;
@@ -1108,7 +1130,12 @@ async fn make_one(
         .map_err(|error| format!("Reading the clip before this one stopped unexpectedly: {error}"))??;
         continued.as_str()
     };
-    let files = settings::load(app).files;
+    let loaded = settings::load(app);
+    if loaded.model != model {
+        return Err(format!("The video model in Settings is now {}. Switch it back to {} or clear the job, then try again.", loaded.model.name(), model.name()));
+    }
+    let files = loaded.active_files();
+    let total_steps = files.steps();
     let report = |stage: &'static str, progress: f64| {
         update(app, queue, generation, false, |inner| {
             if let Some(layer) = inner.job.as_ref().and_then(|job| job.place_of(id)) {
@@ -1119,7 +1146,7 @@ async fn make_one(
     let bytes = engine::make_clip(app, engine, &files, layer_job.clip_prompt(clip), size, image, |step| match step {
         Step::Loading => report("loading", 0.0),
         Step::Sampling { step, preview } => {
-            report("generating", step as f64 / f64::from(VIDEO_STEPS));
+            report("generating", step as f64 / f64::from(total_steps));
             if let Some(preview) = preview {
                 let _ = app.emit("clip-preview", format!("data:image/png;base64,{preview}"));
             }
@@ -1141,6 +1168,7 @@ mod tests {
         Job {
             document: String::new(),
             output_dir: r"D:\Out".into(),
+            model: ModelKind::Wan22,
             clip_width: 0,
             clip_height: 0,
             layers: statuses

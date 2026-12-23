@@ -33,7 +33,7 @@ export function TitleBar({ updateAvailable, onAbout, onSettings }: Props) {
       )}
       <div className="titlebar-spacer" data-tauri-drag-region />
       <div className="titlebar-end">
-        <button className="titlebar-button" onClick={onSettings} title="Settings: the engine and the Wan 2.2 model files">
+        <button className="titlebar-button" onClick={onSettings} title="Settings: the engine and the video model files">
           <GearSix size={16} /> Settings
         </button>
         <button className="titlebar-button" onClick={onAbout} title="About Image Sage Video, and updates" aria-label="About">

@@ -14,15 +14,15 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
-use crate::clip_size::{CLIP_FRAMES, FPS};
+use crate::clip_size::{CLIP_FRAMES, FPS, SULPHUR_CLIP_FRAMES, SULPHUR_FPS, SULPHUR_SIZE_MULTIPLE};
 
 /**
  * The local engine, the same one Image Sage uses: stable-diffusion.cpp's
- * `sd-server.exe` (CUDA 12 build) runs Wan 2.2 image-to-video on this
- * computer. When Image Sage has the engine installed, this app runs that
- * copy; if not, it downloads its own from the same pinned upstream release
- * and checks it against its SHA-256. The model files are the user's own
- * (for example a ComfyUI models folder) and are read in place.
+ * `sd-server.exe` (CUDA 12 build) runs Wan 2.2 or Sulphur 2 (LTX-2.3)
+ * image-to-video on this computer. When Image Sage has the engine installed,
+ * this app runs that copy; if not, it downloads its own from the same pinned
+ * upstream release and checks it against its SHA-256. The model files are
+ * the user's own (for example a ComfyUI models folder) and are read in place.
  *
  * The engine keeps the model loaded between clips. `Engine::stop` ends the
  * engine process, which frees the GPU memory; Pause uses it.
@@ -38,9 +38,56 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const LOG_LINES: usize = 20;
-/// Sampling steps for one clip, shared by Wan 2.2's two models.
+/// Sampling steps for one Wan 2.2 clip, shared by its two models.
 pub const VIDEO_STEPS: u32 = 20;
 const CFG_SCALE: f64 = 3.5;
+/// Sampling steps for a Sulphur 2 clip with the distillation LoRA, and its CFG.
+const SULPHUR_DISTILLED_STEPS: u32 = 8;
+const SULPHUR_DISTILLED_CFG: f64 = 1.0;
+/// Sampling steps for a Sulphur 2 clip of the base model, and its CFG.
+const SULPHUR_BASE_STEPS: u32 = 20;
+const SULPHUR_BASE_CFG: f64 = 3.6;
+/// Sulphur 2's default negative prompt, from its maker's workflow.
+pub const DEFAULT_SULPHUR_NEGATIVE_PROMPT: &str = "pc game, console game, video game, cartoon, childish, ugly";
+
+/// The video model that the app uses.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelKind {
+    #[default]
+    Wan22,
+    Sulphur2,
+}
+
+impl ModelKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wan22 => "Wan 2.2",
+            Self::Sulphur2 => "Sulphur 2",
+        }
+    }
+
+    pub fn fps(self) -> u32 {
+        match self {
+            Self::Wan22 => FPS,
+            Self::Sulphur2 => SULPHUR_FPS,
+        }
+    }
+
+    pub fn frames(self) -> u32 {
+        match self {
+            Self::Wan22 => CLIP_FRAMES,
+            Self::Sulphur2 => SULPHUR_CLIP_FRAMES,
+        }
+    }
+
+    pub fn size_multiple(self) -> u32 {
+        match self {
+            Self::Wan22 => 16,
+            Self::Sulphur2 => SULPHUR_SIZE_MULTIPLE,
+        }
+    }
+}
 
 struct EngineZip {
     name: &'static str,
@@ -270,6 +317,189 @@ impl ModelFiles {
     }
 }
 
+/// One LoRA for Sulphur 2: one file for the LTX-2.3 model, with its strength.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SimpleLora {
+    pub file: String,
+    pub strength: f64,
+    /// The user turned this file off. The file and its strength stay in the list, but no clip uses it.
+    pub off: bool,
+}
+
+impl Default for SimpleLora {
+    fn default() -> Self {
+        Self { file: String::new(), strength: 1.0, off: false }
+    }
+}
+
+/// Sulphur 2 (LTX-2.3 image-to-video)'s files and clip settings.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SulphurFiles {
+    /// The Sulphur 2 transformer.
+    pub diffusion_model: String,
+    /// The Gemma 3 12B text encoder, as a GGUF file.
+    pub text_encoder: String,
+    /// LTX-2.3's embeddings connectors.
+    pub connectors: String,
+    /// LTX-2.3's video VAE.
+    pub vae: String,
+    /// What every clip avoids.
+    pub negative_prompt: String,
+    /// Use the distillation LoRA's short schedule (8 steps, CFG 1); false uses the base schedule.
+    pub distilled: bool,
+    /// The LoRAs of every clip, in the sequence the engine gets them.
+    pub loras: Vec<SimpleLora>,
+}
+
+impl Default for SulphurFiles {
+    fn default() -> Self {
+        Self {
+            diffusion_model: String::new(),
+            text_encoder: String::new(),
+            connectors: String::new(),
+            vae: String::new(),
+            negative_prompt: DEFAULT_SULPHUR_NEGATIVE_PROMPT.into(),
+            distilled: true,
+            loras: Vec::new(),
+        }
+    }
+}
+
+impl SulphurFiles {
+    /// The files that are not set or do not exist, by name. A LoRA is optional, so it counts only when it is set and not turned off.
+    pub fn missing(&self) -> Vec<&'static str> {
+        let mut missing: Vec<&'static str> = [
+            (&self.diffusion_model, "model"),
+            (&self.text_encoder, "text encoder"),
+            (&self.connectors, "embeddings connectors"),
+            (&self.vae, "video VAE"),
+        ]
+        .into_iter()
+        .filter(|(path, _)| path.trim().is_empty() || !Path::new(path.trim()).is_file())
+        .map(|(_, name)| name)
+        .collect();
+        let lost = |path: &str| !path.trim().is_empty() && !Path::new(path.trim()).is_file();
+        if self.loras.iter().any(|lora| !lora.off && lost(&lora.file)) {
+            missing.push("LoRA");
+        }
+        missing
+    }
+
+    /// The folder the engine reads LoRAs from, when a LoRA is set: the nearest folder that holds them all.
+    fn lora_dir(&self) -> Option<PathBuf> {
+        let folders: Vec<&Path> = self
+            .loras
+            .iter()
+            .map(|lora| lora.file.as_str())
+            .filter(|path| !path.trim().is_empty())
+            .filter_map(|path| Path::new(path.trim()).parent())
+            .collect();
+        let shared = folders.first()?.ancestors().find(|folder| folders.iter().all(|other| other.starts_with(folder)))?;
+        Some(shared.to_path_buf())
+    }
+
+    /// A LoRA's name for the engine: its path from the LoRA folder, with forward slashes. None when the LoRA is not set.
+    fn lora_name(&self, lora: &str) -> Option<String> {
+        if lora.trim().is_empty() {
+            return None;
+        }
+        let inside = Path::new(lora.trim()).strip_prefix(self.lora_dir()?).ok()?;
+        Some(inside.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
+    }
+
+    /// The LoRA list of a job, in sequence. A file that is turned off, or has a strength of 0, is left out.
+    fn job_loras(&self) -> Vec<Value> {
+        self.loras
+            .iter()
+            .filter(|lora| !lora.off && lora.strength != 0.0)
+            .filter_map(|lora| {
+                let name = self.lora_name(&lora.file)?;
+                Some(json!({ "path": name, "multiplier": lora.strength }))
+            })
+            .collect()
+    }
+
+    /// The engine's start settings: its model files and the LoRA folder.
+    fn same_start(&self, other: &SulphurFiles) -> bool {
+        self.diffusion_model == other.diffusion_model
+            && self.text_encoder == other.text_encoder
+            && self.connectors == other.connectors
+            && self.vae == other.vae
+            && self.lora_dir() == other.lora_dir()
+    }
+}
+
+/// The files and settings of the active video model.
+#[derive(Clone, PartialEq, Debug)]
+pub enum ActiveFiles {
+    Wan(ModelFiles),
+    Sulphur(SulphurFiles),
+}
+
+impl ActiveFiles {
+    pub fn kind(&self) -> ModelKind {
+        match self {
+            Self::Wan(_) => ModelKind::Wan22,
+            Self::Sulphur(_) => ModelKind::Sulphur2,
+        }
+    }
+
+    pub fn model_name(&self) -> &'static str {
+        self.kind().name()
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.kind().fps()
+    }
+
+    pub fn frames(&self) -> u32 {
+        self.kind().frames()
+    }
+
+    pub fn size_multiple(&self) -> u32 {
+        self.kind().size_multiple()
+    }
+
+    pub fn steps(&self) -> u32 {
+        match self {
+            Self::Wan(_) => VIDEO_STEPS,
+            Self::Sulphur(files) if files.distilled => SULPHUR_DISTILLED_STEPS,
+            Self::Sulphur(_) => SULPHUR_BASE_STEPS,
+        }
+    }
+
+    pub fn missing(&self) -> Vec<&'static str> {
+        match self {
+            Self::Wan(files) => files.missing(),
+            Self::Sulphur(files) => files.missing(),
+        }
+    }
+
+    fn lora_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Wan(files) => files.lora_dir(),
+            Self::Sulphur(files) => files.lora_dir(),
+        }
+    }
+
+    fn job_loras(&self) -> Vec<Value> {
+        match self {
+            Self::Wan(files) => files.job_loras(),
+            Self::Sulphur(files) => files.job_loras(),
+        }
+    }
+
+    fn same_start(&self, other: &ActiveFiles) -> bool {
+        match (self, other) {
+            (Self::Wan(a), Self::Wan(b)) => a.same_start(b),
+            (Self::Sulphur(a), Self::Sulphur(b)) => a.same_start(b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Serialize, Default, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FoundModels {
@@ -279,17 +509,31 @@ pub struct FoundModels {
     vae: Option<String>,
 }
 
+/// The Sulphur 2 files found in a ComfyUI folder.
+#[derive(Serialize, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundSulphurModels {
+    diffusion_model: Option<String>,
+    text_encoder: Option<String>,
+    connectors: Option<String>,
+    vae: Option<String>,
+}
+
 /// Finds Wan 2.2 image-to-video's files in a ComfyUI folder (its root, or its `models` folder).
 #[tauri::command]
 pub fn find_models(folder: String) -> FoundModels {
     find_in_folder(Path::new(&folder))
 }
 
-fn find_in_folder(folder: &Path) -> FoundModels {
-    let Some(root) = [folder.to_path_buf(), folder.join("models"), folder.join("ComfyUI").join("models")]
+/// The ComfyUI models folder from a chosen folder: the folder itself, its `models` folder, or its `ComfyUI/models` folder.
+fn comfy_root(folder: &Path) -> Option<PathBuf> {
+    [folder.to_path_buf(), folder.join("models"), folder.join("ComfyUI").join("models")]
         .into_iter()
         .find(|candidate| ["diffusion_models", "unet", "text_encoders", "clip", "vae"].iter().any(|name| candidate.join(name).is_dir()))
-    else {
+}
+
+fn find_in_folder(folder: &Path) -> FoundModels {
+    let Some(root) = comfy_root(folder) else {
         return FoundModels::default();
     };
     let model_file = |name: &str| name.ends_with(".safetensors") || name.ends_with(".gguf") || name.ends_with(".sft");
@@ -308,6 +552,59 @@ fn find_in_folder(folder: &Path) -> FoundModels {
         }),
         vae: best_file(&root, &["vae"], |name| (model_file(name) && name.contains("wan_2.1_vae")).then_some(0)),
     }
+}
+
+/// Finds Sulphur 2 (LTX-2.3 image-to-video)'s files in a ComfyUI folder (its root, or its `models` folder).
+#[tauri::command]
+pub fn find_sulphur_models(folder: String) -> FoundSulphurModels {
+    find_sulphur_in_folder(Path::new(&folder))
+}
+
+fn find_sulphur_in_folder(folder: &Path) -> FoundSulphurModels {
+    let Some(root) = comfy_root(folder) else {
+        return FoundSulphurModels::default();
+    };
+    let model_file = |name: &str| name.ends_with(".safetensors") || name.ends_with(".gguf") || name.ends_with(".sft");
+    let ltx23 = |name: &str| name.contains("ltx") && (name.contains("2.3") || name.contains("ltx23") || name.contains("ltx-2-3"));
+    let diffusion_model = best_file(&root, &["diffusion_models", "unet", "checkpoints"], |name| {
+        let plain = name.replace(['_', '-'], "");
+        if !model_file(name) || name.contains("lora") {
+            return None;
+        }
+        if plain.contains("sulphur") {
+            Some(if plain.contains("dev") || plain.contains("distil") || plain.contains("base") { 0 } else { 1 })
+        } else if ltx23(name) {
+            Some(3)
+        } else {
+            None
+        }
+    });
+    let text_encoder = best_file(&root, &["text_encoders", "clip"], |name| {
+        if !model_file(name) || !name.contains("gemma") || !name.contains("12b") {
+            return None;
+        }
+        /* Gemma 3, not the stock Gemma 4 of another model family. */
+        if !(name.contains("gemma3") || name.contains("gemma-3") || name.contains("gemma_3")) {
+            return None;
+        }
+        Some(if name.ends_with(".gguf") { 0 } else { 1 })
+    });
+    let connectors = best_file(&root, &["text_encoders", "clip"], |name| {
+        (model_file(name) && name.contains("ltx") && name.contains("connectors")).then_some(0)
+    });
+    let vae = best_file(&root, &["vae"], |name| {
+        if !model_file(name) || !ltx23(name) || name.contains("audio") {
+            return None;
+        }
+        if name.contains("video_vae") {
+            Some(0)
+        } else if name.contains("video") && name.contains("vae") {
+            Some(1)
+        } else {
+            None
+        }
+    });
+    FoundSulphurModels { diffusion_model, text_encoder, connectors, vae }
 }
 
 /// The best-ranked file (lowest rank) in the named folders and their subfolders. `rank` gets the lowercase file name.
@@ -367,7 +664,7 @@ impl ServerLog {
 struct Server {
     child: Child,
     port: u16,
-    files: ModelFiles,
+    files: ActiveFiles,
     ready: bool,
     log: Arc<Mutex<ServerLog>>,
 }
@@ -601,37 +898,66 @@ fn free_port() -> Result<u16, String> {
         .map_err(|error| format!("Could not find a free port for the local engine: {error}"))
 }
 
-/// Starts the engine with Wan 2.2 image-to-video. The start flags are the ones Image Sage uses.
-fn spawn_server(dir: &Path, files: &ModelFiles) -> Result<Server, String> {
-    let port = free_port()?;
-    let mut command = Command::new(dir.join(SERVER_EXE));
-    command
-        .current_dir(dir)
-        .args(["--listen-ip", "127.0.0.1", "--listen-port", &port.to_string()])
-        .args(["--diffusion-model", &files.diffusion_model])
-        .args(["--t5xxl", &files.text_encoder])
-        .args(["--vae", &files.vae])
-        .args(["--high-noise-diffusion-model", &files.high_noise_model])
+/// The engine's start flags for the active model.
+fn server_args(files: &ActiveFiles, port: u16) -> Vec<String> {
+    let mut args = vec!["--listen-ip".into(), "127.0.0.1".into(), "--listen-port".into(), port.to_string()];
+    match files {
+        ActiveFiles::Wan(files) => {
+            args.extend([
+                "--diffusion-model".into(),
+                files.diffusion_model.clone(),
+                "--t5xxl".into(),
+                files.text_encoder.clone(),
+                "--vae".into(),
+                files.vae.clone(),
+                "--high-noise-diffusion-model".into(),
+                files.high_noise_model.clone(),
+            ]);
+        }
+        ActiveFiles::Sulphur(files) => {
+            args.extend([
+                "--diffusion-model".into(),
+                files.diffusion_model.clone(),
+                "--llm".into(),
+                files.text_encoder.clone(),
+                "--embeddings-connectors".into(),
+                files.connectors.clone(),
+                "--vae".into(),
+                files.vae.clone(),
+            ]);
+        }
+    }
+    args.extend([
         /*
-         * Wan 2.2's two models are larger than the GPU memory together, so the
-         * engine keeps part of them outside it. Its default way to apply a LoRA
-         * (into the weights, at once) then stops the engine with an error; at
-         * run time it works.
+         * The models are larger than the GPU memory together (Wan 2.2 has two
+         * of them), so the engine keeps part of them outside it. Its default
+         * way to apply a LoRA (into the weights, at once) then stops the
+         * engine with an error; at run time it works.
          */
-        .args(["--lora-apply-mode", "at_runtime"])
+        "--lora-apply-mode".into(),
+        "at_runtime".into(),
         /*
          * The models stay in system memory, and only the model in use goes to
          * the GPU. Without it, the end of a clip (decoding all its pictures)
-         * did not fit in the GPU memory next to both models, and the driver
-         * moved the extra to system memory, which made it very slow. Image
-         * Sage does not use this flag; it is the one start flag that differs.
+         * did not fit in the GPU memory next to the models.
          */
-        .arg("--offload-to-cpu")
+        "--offload-to-cpu".into(),
         /* The conditioning cache can hand a later job an earlier prompt's encoding, so it is off. */
-        .args(["--conditioning-cache-size", "0"]);
+        "--conditioning-cache-size".into(),
+        "0".into(),
+    ]);
     if let Some(dir) = files.lora_dir() {
-        command.arg("--lora-model-dir").arg(dir);
+        args.push("--lora-model-dir".into());
+        args.push(dir.to_string_lossy().into_owned());
     }
+    args
+}
+
+/// Starts the engine with the active video model.
+fn spawn_server(dir: &Path, files: &ActiveFiles) -> Result<Server, String> {
+    let port = free_port()?;
+    let mut command = Command::new(dir.join(SERVER_EXE));
+    command.current_dir(dir).args(server_args(files, port));
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -694,11 +1020,11 @@ pub enum Step<'a> {
  * Starts the engine with these files, or reuses the running one, and waits
  * until the model is loaded. An engine with other files stops first.
  */
-async fn ready_port(app: &AppHandle, engine: &Engine, files: &ModelFiles, on_step: &mut (impl FnMut(Step<'_>) + Send)) -> Result<u16, String> {
+async fn ready_port(app: &AppHandle, engine: &Engine, files: &ActiveFiles, on_step: &mut (impl FnMut(Step<'_>) + Send)) -> Result<u16, String> {
     let dir = installed_engine_dir(app)?.ok_or("The local engine is not installed. Download it in Settings.")?;
     let missing = files.missing();
     if !missing.is_empty() {
-        return Err(format!("Choose the Wan 2.2 {} in Settings.", missing.join(", ")));
+        return Err(format!("Choose the {} {} in Settings.", files.model_name(), missing.join(", ")));
     }
     let port = {
         let mut slot = engine.lock();
@@ -790,32 +1116,62 @@ impl Drop for CancelOnDrop {
  * shift (5) and the boundary (0.9) are the model makers' values for a clip
  * that starts from a picture.
  */
-fn video_body(prompt: &str, width: u32, height: u32, files: &ModelFiles, image: &str) -> Value {
-    let sample_params = |steps: i64| {
-        json!({
-            "sample_method": "euler",
-            "sample_steps": steps,
-            "flow_shift": 5.0,
-            "guidance": { "txt_cfg": CFG_SCALE }
-        })
+fn video_body(prompt: &str, width: u32, height: u32, files: &ActiveFiles, image: &str) -> Value {
+    let (frames, fps) = (files.frames(), files.fps());
+    let mut body = match files {
+        ActiveFiles::Wan(files) => {
+            let sample_params = |steps: i64| {
+                json!({
+                    "sample_method": "euler",
+                    "sample_steps": steps,
+                    "flow_shift": 5.0,
+                    "guidance": { "txt_cfg": CFG_SCALE }
+                })
+            };
+            json!({
+                "prompt": prompt,
+                "negative_prompt": files.negative_prompt.trim(),
+                "width": width,
+                "height": height,
+                "seed": -1,
+                "video_frames": frames,
+                "fps": fps,
+                "moe_boundary": 0.9,
+                "sample_params": sample_params(i64::from(VIDEO_STEPS)),
+                /* -1 lets the engine take the high-noise steps from the boundary. */
+                "high_noise_sample_params": sample_params(-1),
+                "preview": "proj",
+                "preview_interval": 1,
+                "output_format": "webm",
+                "init_image": image
+            })
+        }
+        ActiveFiles::Sulphur(files) => {
+            let (steps, cfg) = if files.distilled {
+                (SULPHUR_DISTILLED_STEPS, SULPHUR_DISTILLED_CFG)
+            } else {
+                (SULPHUR_BASE_STEPS, SULPHUR_BASE_CFG)
+            };
+            json!({
+                "prompt": prompt,
+                "negative_prompt": files.negative_prompt.trim(),
+                "width": width,
+                "height": height,
+                "seed": -1,
+                "video_frames": frames,
+                "fps": fps,
+                "sample_params": {
+                    "sample_method": "euler",
+                    "sample_steps": steps,
+                    "guidance": { "txt_cfg": cfg }
+                },
+                "preview": "proj",
+                "preview_interval": 1,
+                "output_format": "webm",
+                "init_image": image
+            })
+        }
     };
-    let mut body = json!({
-        "prompt": prompt,
-        "negative_prompt": files.negative_prompt.trim(),
-        "width": width,
-        "height": height,
-        "seed": -1,
-        "video_frames": CLIP_FRAMES,
-        "fps": FPS,
-        "moe_boundary": 0.9,
-        "sample_params": sample_params(i64::from(VIDEO_STEPS)),
-        /* -1 lets the engine take the high-noise steps from the boundary. */
-        "high_noise_sample_params": sample_params(-1),
-        "preview": "proj",
-        "preview_interval": 1,
-        "output_format": "webm",
-        "init_image": image
-    });
     let loras = files.job_loras();
     if !loras.is_empty() {
         body["lora"] = json!(loras);
@@ -861,7 +1217,7 @@ impl PassSteps {
 pub async fn make_clip(
     app: &AppHandle,
     engine: &Engine,
-    files: &ModelFiles,
+    files: &ActiveFiles,
     prompt: &str,
     (width, height): (u32, u32),
     image: &str,
@@ -870,7 +1226,8 @@ pub async fn make_clip(
     let port = ready_port(app, engine, files, &mut on_step).await?;
     on_step(Step::Sampling { step: 0, preview: None });
     let body = video_body(prompt.trim(), width, height, files, image);
-    let result = match run_job(port, &body, &mut on_step).await {
+    let total_steps = files.steps();
+    let result = match run_job(port, &body, total_steps, &mut on_step).await {
         Ok(result) => result,
         Err(error) => return Err(job_error(engine, port, error).await),
     };
@@ -879,7 +1236,7 @@ pub async fn make_clip(
 }
 
 /// Gives the engine one clip job and waits for its result. It calls `on_step` once for each new sampling step.
-async fn run_job(port: u16, body: &Value, on_step: &mut (impl FnMut(Step<'_>) + Send)) -> Result<Value, String> {
+async fn run_job(port: u16, body: &Value, total_steps: u32, on_step: &mut (impl FnMut(Step<'_>) + Send)) -> Result<Value, String> {
     let client = client(REQUEST_TIMEOUT)?;
     let base = format!("http://127.0.0.1:{port}/sdcpp/v1");
     let fail = |error: reqwest::Error| describe_transport_error("the local engine", &error);
@@ -904,7 +1261,7 @@ async fn run_job(port: u16, body: &Value, on_step: &mut (impl FnMut(Step<'_>) + 
                 let preview = &job["preview"];
                 let (Some(step), Some(total)) = (preview["step"].as_u64(), preview["total_steps"].as_u64()) else { continue };
                 let Some(step) = passes.next(preview["pass"].as_u64().unwrap_or(1), step, total) else { continue };
-                if step >= u64::from(VIDEO_STEPS) {
+                if step >= u64::from(total_steps) {
                     on_step(Step::Finishing);
                 } else {
                     on_step(Step::Sampling { step, preview: preview["b64_json"].as_str() });
@@ -918,9 +1275,13 @@ async fn run_job(port: u16, body: &Value, on_step: &mut (impl FnMut(Step<'_>) + 
 mod tests {
     use super::*;
 
+    fn wan(files: ModelFiles) -> ActiveFiles {
+        ActiveFiles::Wan(files)
+    }
+
     #[test]
     fn a_clip_job_uses_both_wan_models_and_starts_from_the_picture() {
-        let body = video_body("a fox runs", 832, 464, &ModelFiles::default(), "data:image/png;base64,AAAA");
+        let body = video_body("a fox runs", 832, 464, &wan(ModelFiles::default()), "data:image/png;base64,AAAA");
         assert_eq!(body["video_frames"], 81);
         assert_eq!(body["fps"], 16);
         assert_eq!(body["output_format"], "webm");
@@ -941,28 +1302,28 @@ mod tests {
         };
         let speed = LoraPair { low_noise: "D:\\models\\loras\\speed\\Fast_Low.safetensors".into(), ..LoraPair::default() };
         let files = ModelFiles { loras: vec![motion.clone()], ..ModelFiles::default() };
-        let body = video_body("x", 832, 464, &files, "data:image/png;base64,AAAA");
+        let body = video_body("x", 832, 464, &wan(files), "data:image/png;base64,AAAA");
         assert_eq!(body["lora"][0], json!({ "path": "Motion_Low.safetensors", "multiplier": 1.0 }));
         assert_eq!(body["lora"][1], json!({ "path": "Motion_High.safetensors", "multiplier": 0.5, "is_high_noise": true }));
 
         let two = ModelFiles { loras: vec![speed, motion.clone()], ..ModelFiles::default() };
-        let body = video_body("x", 832, 464, &two, "data:image/png;base64,AAAA");
+        let body = video_body("x", 832, 464, &wan(two), "data:image/png;base64,AAAA");
         assert_eq!(body["lora"][0], json!({ "path": "speed/Fast_Low.safetensors", "multiplier": 1.0 }));
         assert_eq!(body["lora"][1], json!({ "path": "wan/Motion_Low.safetensors", "multiplier": 1.0 }));
         assert_eq!(body["lora"][2], json!({ "path": "wan/Motion_High.safetensors", "multiplier": 0.5, "is_high_noise": true }));
 
         let off = ModelFiles { loras: vec![LoraPair { low_noise_strength: 0.0, high_noise_strength: 0.0, ..motion.clone() }], ..ModelFiles::default() };
-        assert!(video_body("x", 832, 464, &off, "data:image/png;base64,AAAA").get("lora").is_none());
+        assert!(video_body("x", 832, 464, &wan(off), "data:image/png;base64,AAAA").get("lora").is_none());
 
         /* A file that the user turned off is left out; the other file of the pair stays. */
         let low_off = ModelFiles { loras: vec![LoraPair { low_noise_off: true, ..motion.clone() }], ..ModelFiles::default() };
-        let body = video_body("x", 832, 464, &low_off, "data:image/png;base64,AAAA");
+        let body = video_body("x", 832, 464, &wan(low_off.clone()), "data:image/png;base64,AAAA");
         assert_eq!(body["lora"], json!([{ "path": "Motion_High.safetensors", "multiplier": 0.5, "is_high_noise": true }]));
         assert!(low_off.same_start(&ModelFiles { loras: vec![motion.clone()], ..ModelFiles::default() }));
         assert_eq!(ModelFiles { loras: vec![motion.clone()], ..ModelFiles::default() }.missing().iter().filter(|name| name.contains("LoRA")).count(), 2);
         assert_eq!(low_off.missing().iter().filter(|name| name.contains("LoRA")).collect::<Vec<_>>(), [&"high-noise LoRA"]);
         let both_off = ModelFiles { loras: vec![LoraPair { low_noise_off: true, high_noise_off: true, ..motion }], ..ModelFiles::default() };
-        assert!(video_body("x", 832, 464, &both_off, "data:image/png;base64,AAAA").get("lora").is_none());
+        assert!(video_body("x", 832, 464, &wan(both_off), "data:image/png;base64,AAAA").get("lora").is_none());
     }
 
     #[test]
@@ -978,6 +1339,64 @@ mod tests {
     #[test]
     fn files_that_are_not_set_are_missing() {
         assert_eq!(ModelFiles::default().missing(), vec!["low-noise model", "high-noise model", "text encoder", "VAE"]);
+        assert_eq!(SulphurFiles::default().missing(), vec!["model", "text encoder", "embeddings connectors", "video VAE"]);
+    }
+
+    #[test]
+    fn a_sulphur_clip_job_uses_sulphur_settings_and_loras() {
+        let files = SulphurFiles {
+            loras: vec![
+                SimpleLora { file: "D:\\models\\loras\\ltx\\Sulphur.safetensors".into(), strength: 0.7, off: false },
+                SimpleLora { file: "D:\\models\\loras\\speed\\Fast.safetensors".into(), strength: 0.5, off: false },
+                SimpleLora { file: "D:\\models\\loras\\ltx\\Off.safetensors".into(), strength: 1.0, off: true },
+            ],
+            ..SulphurFiles::default()
+        };
+        let body = video_body("a fox runs", 800, 448, &ActiveFiles::Sulphur(files.clone()), "data:image/png;base64,AAAA");
+        assert_eq!(body["video_frames"], 121);
+        assert_eq!(body["fps"], 24);
+        assert_eq!(body["output_format"], "webm");
+        assert_eq!(body["sample_params"]["sample_steps"], 8);
+        assert_eq!(body["sample_params"]["guidance"]["txt_cfg"], 1.0);
+        assert_eq!(body["negative_prompt"], DEFAULT_SULPHUR_NEGATIVE_PROMPT);
+        assert!(body.get("moe_boundary").is_none());
+        assert_eq!(body["lora"][0], json!({ "path": "ltx/Sulphur.safetensors", "multiplier": 0.7 }));
+        assert_eq!(body["lora"][1], json!({ "path": "speed/Fast.safetensors", "multiplier": 0.5 }));
+        assert_eq!(body["lora"].as_array().unwrap().len(), 2);
+
+        let base = video_body("x", 800, 448, &ActiveFiles::Sulphur(SulphurFiles { distilled: false, ..SulphurFiles::default() }), "data:image/png;base64,AAAA");
+        assert_eq!(base["sample_params"]["sample_steps"], 20);
+        assert_eq!(base["sample_params"]["guidance"]["txt_cfg"], 3.6);
+    }
+
+    #[test]
+    fn the_engine_starts_with_the_chosen_model_files() {
+        let wan = server_args(&wan(ModelFiles {
+            diffusion_model: "D:\\m\\low.safetensors".into(),
+            high_noise_model: "D:\\m\\high.safetensors".into(),
+            text_encoder: "D:\\m\\umt5.safetensors".into(),
+            vae: "D:\\m\\vae.safetensors".into(),
+            ..ModelFiles::default()
+        }), 9123);
+        assert!(wan.windows(2).any(|pair| pair == ["--diffusion-model", "D:\\m\\low.safetensors"]));
+        assert!(wan.windows(2).any(|pair| pair == ["--high-noise-diffusion-model", "D:\\m\\high.safetensors"]));
+        assert!(wan.windows(2).any(|pair| pair == ["--t5xxl", "D:\\m\\umt5.safetensors"]));
+        assert!(!wan.iter().any(|arg| arg == "--llm"));
+
+        let sulphur = server_args(&ActiveFiles::Sulphur(SulphurFiles {
+            diffusion_model: "D:\\m\\sulphur.safetensors".into(),
+            text_encoder: "D:\\m\\gemma.gguf".into(),
+            connectors: "D:\\m\\connectors.safetensors".into(),
+            vae: "D:\\m\\video_vae.safetensors".into(),
+            loras: vec![SimpleLora { file: "D:\\m\\loras\\Sulphur.safetensors".into(), ..SimpleLora::default() }],
+            ..SulphurFiles::default()
+        }), 9123);
+        assert!(sulphur.windows(2).any(|pair| pair == ["--diffusion-model", "D:\\m\\sulphur.safetensors"]));
+        assert!(sulphur.windows(2).any(|pair| pair == ["--llm", "D:\\m\\gemma.gguf"]));
+        assert!(sulphur.windows(2).any(|pair| pair == ["--embeddings-connectors", "D:\\m\\connectors.safetensors"]));
+        assert!(sulphur.windows(2).any(|pair| pair == ["--vae", "D:\\m\\video_vae.safetensors"]));
+        assert!(sulphur.windows(2).any(|pair| pair == ["--lora-model-dir", "D:\\m\\loras"]));
+        assert!(!sulphur.iter().any(|arg| arg == "--high-noise-diffusion-model"));
     }
 
     #[test]

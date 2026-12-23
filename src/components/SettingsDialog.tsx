@@ -9,6 +9,7 @@ import {
   engineDownload,
   engineStatus,
   findModels,
+  findSulphurModels,
   folderOf,
   settingsFromImageSage,
   settingsGet,
@@ -16,7 +17,10 @@ import {
   type EngineStatus,
   type LoraPair,
   type ModelFiles,
-  type SettingsView
+  type SettingsView,
+  type SimpleLora,
+  type SulphurFiles,
+  type VideoModel
 } from "../lib/api";
 
 interface Props {
@@ -24,6 +28,7 @@ interface Props {
 }
 
 type FileKey = "highNoiseModel" | "diffusionModel" | "textEncoder" | "vae";
+type SulphurFileKey = "diffusionModel" | "textEncoder" | "connectors" | "vae";
 
 const MODEL_ROWS: { key: FileKey; label: string; help: string }[] = [
   { key: "highNoiseModel", label: "High-noise model", help: "Wan 2.2 image-to-video, high noise. It starts each clip." },
@@ -31,6 +36,18 @@ const MODEL_ROWS: { key: FileKey; label: string; help: string }[] = [
   { key: "textEncoder", label: "Text encoder", help: "The UMT5-XXL text encoder." },
   { key: "vae", label: "VAE", help: "The Wan 2.1 VAE." }
 ];
+
+const SULPHUR_ROWS: { key: SulphurFileKey; label: string; help: string }[] = [
+  { key: "diffusionModel", label: "Model", help: "Sulphur 2's LTX-2.3 transformer (for example sulphur_dev_fp8mixed.safetensors)." },
+  { key: "textEncoder", label: "Text encoder", help: "The Gemma 3 12B text encoder, as a GGUF file." },
+  { key: "connectors", label: "Embeddings connectors", help: "The LTX-2.3 embeddings connectors file." },
+  { key: "vae", label: "Video VAE", help: "The LTX-2.3 video VAE." }
+];
+
+const MODEL_NAMES: Record<VideoModel, string> = {
+  wan22: "Wan 2.2",
+  sulphur2: "Sulphur 2"
+};
 
 const LORA_SIDES = [
   { file: "highNoise", strength: "highNoiseStrength", off: "highNoiseOff", label: "High", pass: "high-noise" },
@@ -40,13 +57,15 @@ const LORA_SIDES = [
 const MODEL_FILTER = [{ name: "Model files", extensions: ["safetensors", "gguf", "sft"] }];
 
 /**
- * Settings: the local engine, and Wan 2.2 image-to-video's model files.
+ * Settings: the local engine, the video model, and its model files.
  * The model files are your own (for example from ComfyUI); the app reads
  * them in place. The settings are saved in an encrypted file.
  */
 export function SettingsDialog({ onClose }: Props) {
   const [view, setView] = useState<SettingsView | null>(null);
+  const [model, setModel] = useState<VideoModel>("wan22");
   const [files, setFiles] = useState<ModelFiles | null>(null);
+  const [sulphur, setSulphur] = useState<SulphurFiles | null>(null);
   const [engine, setEngine] = useState<EngineStatus | null>(null);
   const [download, setDownload] = useState<{ stage: string; progress: number } | null>(null);
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
@@ -60,9 +79,12 @@ export function SettingsDialog({ onClose }: Props) {
   useEffect(() => {
     void settingsGet().then((loaded) => {
       setView(loaded);
+      setModel(loaded.settings.model);
       setFiles(loaded.settings.files);
+      setSulphur(loaded.settings.sulphur);
       const last = loaded.settings.files.loras.at(-1);
-      setLoraFolder(loaded.settings.loraFolder || folderOf(last?.highNoise || last?.lowNoise || ""));
+      const lastSulphur = loaded.settings.sulphur.loras.at(-1);
+      setLoraFolder(loaded.settings.loraFolder || folderOf(last?.highNoise || last?.lowNoise || lastSulphur?.file || ""));
     });
     void engineStatus().then(setEngine);
   }, []);
@@ -83,10 +105,29 @@ export function SettingsDialog({ onClose }: Props) {
   }, [onClose, download, adding]);
 
   const change = (patch: Partial<ModelFiles>) => setFiles((current) => (current ? { ...current, ...patch } : current));
+  const changeSulphur = (patch: Partial<SulphurFiles>) => setSulphur((current) => (current ? { ...current, ...patch } : current));
 
   const browse = async (key: FileKey) => {
     const picked = await open({ multiple: false, filters: MODEL_FILTER, defaultPath: files?.[key] || undefined });
     if (typeof picked === "string") change({ [key]: picked });
+  };
+
+  const browseSulphur = async (key: SulphurFileKey) => {
+    const picked = await open({ multiple: false, filters: MODEL_FILTER, defaultPath: sulphur?.[key] || undefined });
+    if (typeof picked === "string") changeSulphur({ [key]: picked });
+  };
+
+  const changeSulphurLora = (index: number, patch: Partial<SimpleLora>) =>
+    setSulphur((current) => (current ? { ...current, loras: current.loras.map((lora, at) => (at === index ? { ...lora, ...patch } : lora)) } : current));
+
+  const removeSulphurLora = (index: number) =>
+    setSulphur((current) => (current ? { ...current, loras: current.loras.filter((_, at) => at !== index) } : current));
+
+  const addSulphurLora = async () => {
+    const picked = await open({ multiple: false, filters: MODEL_FILTER, defaultPath: loraFolder || undefined });
+    if (typeof picked !== "string") return;
+    setSulphur((current) => (current ? { ...current, loras: [...current.loras, { file: picked, strength: 1, off: false }] } : current));
+    await rememberLoraFolder(folderOf(picked));
   };
 
   const changeLora = (index: number, patch: Partial<LoraPair>) =>
@@ -158,6 +199,20 @@ export function SettingsDialog({ onClose }: Props) {
   const findInFolder = async () => {
     const folder = await open({ directory: true, title: "Choose your ComfyUI folder, or its models folder" });
     if (typeof folder !== "string") return;
+    if (model === "sulphur2") {
+      const found = await findSulphurModels(folder);
+      const patch: Partial<SulphurFiles> = {};
+      for (const key of ["diffusionModel", "textEncoder", "connectors", "vae"] as const) {
+        const path = found[key];
+        if (path) patch[key] = path;
+      }
+      const count = Object.keys(patch).length;
+      changeSulphur(patch);
+      setNotice(count
+        ? { error: false, text: `${count} of 4 Sulphur 2 files were found. Save to keep them.` }
+        : { error: true, text: "No Sulphur 2 files were found in that folder." });
+      return;
+    }
     const found = await findModels(folder);
     const patch: Partial<ModelFiles> = {};
     for (const key of ["diffusionModel", "highNoiseModel", "textEncoder", "vae"] as const) {
@@ -184,12 +239,12 @@ export function SettingsDialog({ onClose }: Props) {
   };
 
   const save = async () => {
-    if (!view || !files) return;
+    if (!view || !files || !sulphur) return;
     setSaving(true);
     try {
       /* The newest saved settings keep the output folder that a job may have set while this dialog was open. */
       const latest = await settingsGet();
-      await settingsSet({ ...latest.settings, files });
+      await settingsSet({ ...latest.settings, model, files, sulphur });
       onClose();
     } catch (error) {
       setNotice({ error: true, text: String(error) });
@@ -231,6 +286,25 @@ export function SettingsDialog({ onClose }: Props) {
             )}
           </section>
 
+          <section className="settings-section">
+            <h3>Video model</h3>
+            <div className="model-choice">
+              {(Object.keys(MODEL_NAMES) as VideoModel[]).map((value) => (
+                <button
+                  key={value}
+                  className={`button small ${model === value ? "primary" : "secondary"}`}
+                  onClick={() => setModel(value)}
+                  title={value === "wan22" ? "Make clips with Wan 2.2 image-to-video" : "Make clips with Sulphur 2 (LTX-2.3 image-to-video)"}
+                >
+                  {MODEL_NAMES[value]}
+                </button>
+              ))}
+            </div>
+            <div className="settings-line">The clips use the files of the chosen model. Clear a job in the list before you change the model and start again.</div>
+          </section>
+
+          {model === "wan22" && (
+            <>
           <section className="settings-section">
             <div className="settings-heading">
               <h3>Wan 2.2 image-to-video files</h3>
@@ -318,6 +392,88 @@ export function SettingsDialog({ onClose }: Props) {
               <textarea rows={3} value={files.negativePrompt} spellCheck={false} onChange={(event) => change({ negativePrompt: event.target.value })} />
             )}
           </section>
+            </>
+          )}
+
+          {model === "sulphur2" && (
+            <>
+          <section className="settings-section">
+            <div className="settings-heading">
+              <h3>Sulphur 2 files</h3>
+              <div className="settings-heading-actions">
+                <button className="button secondary small" onClick={() => void findInFolder()} title="Find the four Sulphur 2 files in a ComfyUI folder">
+                  <MagnifyingGlass size={14} /> Find in Folder…
+                </button>
+              </div>
+            </div>
+            {sulphur && SULPHUR_ROWS.map((row) => (
+              <label className="file-row" key={row.key} title={row.help}>
+                <span>{row.label}</span>
+                <input type="text" value={sulphur[row.key]} spellCheck={false} onChange={(event) => changeSulphur({ [row.key]: event.target.value })} placeholder="Not set" />
+                <button className="button secondary small" onClick={() => void browseSulphur(row.key)} aria-label={`Choose the ${row.label}`}><FolderOpen size={15} /></button>
+              </label>
+            ))}
+            {sulphur && (
+              <label className="file-row" title="The distillation LoRA uses a short schedule; the base model uses the longer one.">
+                <span>Sampling</span>
+                <select value={sulphur.distilled ? "distilled" : "base"} onChange={(event) => changeSulphur({ distilled: event.target.value === "distilled" })}>
+                  <option value="distilled">Distilled (8 steps, CFG 1)</option>
+                  <option value="base">Base (20 steps, CFG 3.6)</option>
+                </select>
+              </label>
+            )}
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-heading">
+              <h3>LoRAs (optional)</h3>
+              <button className="button secondary small" onClick={() => void addSulphurLora()} disabled={!sulphur}><Plus size={14} weight="bold" /> Add LoRA</button>
+            </div>
+            {sulphur && sulphur.loras.length === 0 && <div className="settings-line">No LoRA. Every clip uses the model as it is.</div>}
+            {sulphur && sulphur.loras.length > 0 && (
+              <div className="lora-list">
+                {sulphur.loras.map((lora, index) => (
+                  <div className="lora-row single" key={index}>
+                    <div className="lora-files">
+                      <div className={`lora-file single${lora.off ? " off" : ""}`}>
+                        <input
+                          type="checkbox"
+                          checked={!lora.off}
+                          disabled={!lora.file}
+                          title={lora.off ? "This file is off: no clip uses it. Click to use it." : "Every clip uses this file. Click to turn the file off; it stays in the list."}
+                          aria-label="Use this LoRA"
+                          onChange={(event) => changeSulphurLora(index, { off: !event.target.checked })}
+                        />
+                        <span title={lora.file}>{baseName(lora.file)}</span>
+                        <StrengthInput
+                          value={lora.strength}
+                          disabled={!lora.file}
+                          title="Strength, from 0 to 2: 1 is full strength"
+                          label="The strength of this LoRA"
+                          onChange={(value) => changeSulphurLora(index, { strength: value })}
+                        />
+                      </div>
+                    </div>
+                    <button className="button secondary small" onClick={() => removeSulphurLora(index)} aria-label="Remove this LoRA" title="Remove this LoRA"><Trash size={15} /></button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="settings-section">
+            <div className="settings-heading">
+              <h3>Negative prompt</h3>
+              {view && sulphur && sulphur.negativePrompt !== view.defaultSulphurNegativePrompt && (
+                <button className="link-button" onClick={() => changeSulphur({ negativePrompt: view.defaultSulphurNegativePrompt })}>Restore the default</button>
+              )}
+            </div>
+            {sulphur && (
+              <textarea rows={3} value={sulphur.negativePrompt} spellCheck={false} onChange={(event) => changeSulphur({ negativePrompt: event.target.value })} />
+            )}
+          </section>
+            </>
+          )}
 
           {notice && (
             <div className={`settings-line ${notice.error ? "error" : "ok"}`}>
@@ -327,7 +483,7 @@ export function SettingsDialog({ onClose }: Props) {
         </div>
         <footer className="dialog-footer">
           <button className="button secondary" onClick={onClose} disabled={!!download}>Cancel</button>
-          <button className="button primary" onClick={() => void save()} disabled={!files || saving || !!download}>Save</button>
+          <button className="button primary" onClick={() => void save()} disabled={!files || !sulphur || saving || !!download}>Save</button>
         </footer>
       </div>
     </div>

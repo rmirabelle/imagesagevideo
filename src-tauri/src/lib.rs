@@ -108,6 +108,7 @@ pub fn run() {
             engine::engine_status,
             engine::engine_download,
             engine::find_models,
+            engine::find_sulphur_models,
             settings::settings_get,
             settings::settings_set,
             settings::settings_from_image_sage,

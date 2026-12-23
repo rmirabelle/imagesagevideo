@@ -1,12 +1,13 @@
 # Image Sage Video
 
-Makes a video from every layer of an [Image Sage](https://github.com/rmirabelle/imagesage) document, on your own computer, with Wan 2.2.
+Makes a video from every layer of an [Image Sage](https://github.com/rmirabelle/imagesage) document, on your own computer, with Wan 2.2 or Sulphur 2.
 
-You open a `.imagesage` document and choose a folder. For each layer, Image Sage Video makes one video. You choose how many 5-second clips the video has. The first clip starts from the layer's picture. Each clip after it starts from the last picture of the clip before. The layer's prompt tells Wan 2.2 what happens in all of them. The job runs in the background; the window can hide in the tray.
+You open a `.imagesage` document and choose a folder. For each layer, Image Sage Video makes one video. You choose how many 5-second clips the video has. The first clip starts from the layer's picture. Each clip after it starts from the last picture of the clip before. The layer's prompt tells the video model what happens in all of them. The job runs in the background; the window can hide in the tray.
 
 ## Features
 
-- **One video for each layer** — you choose the number of 5-second clips (1 to 20). The clips are small (within 832 × 480, in the document's shape), with 16 pictures each second. Two clips make a 10-second video.
+- **One video for each layer** — you choose the number of 5-second clips (1 to 20). The clips are small (within 832 × 480, in the document's shape): 16 pictures each second with Wan 2.2, or 24 with Sulphur 2. Two clips make a 10-second video.
+- **Two video models** — Settings chooses Wan 2.2 image-to-video or Sulphur 2 (LTX-2.3 image-to-video). Sulphur 2 clips are silent for now.
 - **Clips that continue one another** — when a clip is done, its last picture becomes the first picture of the next clip. When all clips of a layer are done, they are joined into one WebM file and the clips are deleted. The clips are not encoded again, so the join is fast and loses no quality.
 - **Choose the layers** — every layer is on at the start; turn off the ones you do not want.
 - **Pause and resume** — Pause stops the clip in work and removes the model from the GPU memory. Resume loads the model and makes that clip again from its start.
@@ -24,6 +25,7 @@ You open a `.imagesage` document and choose a folder. For each layer, Image Sage
 - Windows 10 or 11 (64-bit).
 - An NVIDIA graphics card (24 GB or more of graphics memory works best).
 - Wan 2.2 image-to-video's model files: the high-noise and the low-noise model, the UMT5-XXL text encoder, and the Wan 2.1 VAE (for example from a ComfyUI models folder).
+- Or Sulphur 2 (LTX-2.3 image-to-video)'s files: the Sulphur 2 transformer (or a base/variant that the LTX-2.3 loader reads), a Gemma 3 12B GGUF text encoder, the LTX-2.3 embeddings connectors, and the LTX-2.3 video VAE. The optional distillation LoRA makes clips in 8 steps; the base schedule uses 20 steps.
 
 The local engine is stable-diffusion.cpp's `sd-server.exe`, the same engine Image Sage uses. When Image Sage has it installed, Image Sage Video uses that copy; if not, **Settings** downloads it (about 0.9 GB). On first use, the model files and LoRAs are copied from Image Sage's settings, when it has them.
 

@@ -4,19 +4,24 @@ use tauri::{AppHandle, Manager};
 
 use crate::{
     crypto,
-    engine::{self, ModelFiles},
+    engine::{self, ActiveFiles, ModelFiles, ModelKind, SulphurFiles},
 };
 
 /**
- * The app's settings: Wan 2.2's model files, and the choices of the last
- * job. They are kept in one encrypted file in the app's settings folder.
- * On first use, the model files come from Image Sage's settings, when Image
- * Sage has them.
+ * The app's settings: the video model and its model files, and the choices
+ * of the last job. They are kept in one encrypted file in the app's settings
+ * folder. On first use, the Wan 2.2 model files come from Image Sage's
+ * settings, when Image Sage has them.
  */
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    /// The video model that the app makes clips with.
+    pub model: ModelKind,
+    /// Wan 2.2's model files.
     pub files: ModelFiles,
+    /// Sulphur 2's model files.
+    pub sulphur: SulphurFiles,
     /// The folder the last job saved its videos in.
     pub output_dir: String,
     /// How many 5-second clips each layer's video had in the last job.
@@ -28,10 +33,22 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            model: ModelKind::Wan22,
             files: ModelFiles::default(),
+            sulphur: SulphurFiles::default(),
             output_dir: String::new(),
             clips_per_layer: crate::queue::DEFAULT_CLIPS_PER_LAYER,
             lora_folder: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// The files and settings of the active video model.
+    pub fn active_files(&self) -> ActiveFiles {
+        match self.model {
+            ModelKind::Wan22 => ActiveFiles::Wan(self.files.clone()),
+            ModelKind::Sulphur2 => ActiveFiles::Sulphur(self.sulphur.clone()),
         }
     }
 }
@@ -45,6 +62,7 @@ pub struct SettingsView {
     /// Image Sage has Wan 2.2 settings that can be copied.
     image_sage_available: bool,
     default_negative_prompt: &'static str,
+    default_sulphur_negative_prompt: &'static str,
 }
 
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -72,10 +90,11 @@ pub fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
 pub fn settings_get(app: AppHandle) -> SettingsView {
     let settings = load(&app);
     SettingsView {
-        missing: settings.files.missing(),
+        missing: settings.active_files().missing(),
         settings,
         image_sage_available: engine::image_sage_files(&app).is_some(),
         default_negative_prompt: engine::DEFAULT_NEGATIVE_PROMPT,
+        default_sulphur_negative_prompt: engine::DEFAULT_SULPHUR_NEGATIVE_PROMPT,
     }
 }
 

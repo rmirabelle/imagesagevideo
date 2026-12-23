@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{fs::File, io::Read, path::Path};
 use zip::ZipArchive;
 
-use crate::clip_size::{clip_size, SMALL_PIXELS};
+use crate::clip_size::{clip_size_multiple, SMALL_PIXELS};
 
 /**
  * Reads an Image Sage document (`.imagesage`): a zip archive with a
@@ -209,10 +209,10 @@ fn document_size(archive: &mut ZipArchive<File>, layers: &[LayerRef]) -> Result<
         .map_err(|error| format!("Could not read the document size: {error}"))
 }
 
-/// The size of a document's clips. Every clip has the document's shape, so the clips can be joined.
-pub fn document_clip_size(path: &Path, layers: &[LayerRef]) -> Result<(u32, u32), String> {
+/// The size of a document's clips. Every clip has the document's shape, so the clips can be joined. The sides are multiples of `side_multiple`.
+pub fn document_clip_size(path: &Path, layers: &[LayerRef], side_multiple: u32) -> Result<(u32, u32), String> {
     let (width, height) = if is_photo(path) { read_photo(path)?.dimensions() } else { document_size(&mut open_archive(path)?, layers)? };
-    clip_size(width, height, SMALL_PIXELS).ok_or_else(|| "The document is wider or taller than 3:1; Wan 2.2 cannot make a clip of that shape.".to_string())
+    clip_size_multiple(width, height, SMALL_PIXELS, side_multiple).ok_or_else(|| "The document is wider or taller than 3:1; the video model cannot make a clip of that shape.".to_string())
 }
 
 /// Puts `layers` (bottom first) on a black picture of the document's size.
@@ -277,7 +277,7 @@ fn jpeg_url(small: &RgbaImage) -> Result<String, String> {
     Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)))
 }
 
-fn document_info(path: &Path) -> Result<DocumentInfo, String> {
+fn document_info(path: &Path, side_multiple: u32) -> Result<DocumentInfo, String> {
     let photo = is_photo(path);
     let mut archive = if photo { None } else { Some(open_archive(path)?) };
     let layers = match archive.as_mut() {
@@ -296,7 +296,7 @@ fn document_info(path: &Path) -> Result<DocumentInfo, String> {
         }
         infos.push(LayerInfo { thumbnail: thumbnail(&picture)?, tile: layer.tile, name: layer.name, prompt: layer.prompt, hidden: layer.hidden });
     }
-    let clip = clip_size(size.0, size.1, SMALL_PIXELS);
+    let clip = clip_size_multiple(size.0, size.1, SMALL_PIXELS, side_multiple);
     Ok(DocumentInfo {
         path: path.to_string_lossy().into_owned(),
         width: size.0,
@@ -309,8 +309,9 @@ fn document_info(path: &Path) -> Result<DocumentInfo, String> {
 
 /// Reads a document's layers with a small picture of each, on a worker thread.
 #[tauri::command]
-pub async fn open_document(path: String) -> Result<DocumentInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || document_info(Path::new(&path)))
+pub async fn open_document(app: tauri::AppHandle, path: String) -> Result<DocumentInfo, String> {
+    let side_multiple = crate::settings::load(&app).active_files().size_multiple();
+    tauri::async_runtime::spawn_blocking(move || document_info(Path::new(&path), side_multiple))
         .await
         .map_err(|error| format!("Reading the document stopped unexpectedly: {error}"))?
 }
@@ -447,11 +448,11 @@ mod tests {
         assert_eq!(layers.len(), 1);
         assert_eq!((layers[0].tile.as_str(), layers[0].prompt.as_str()), (PHOTO_TILE, ""));
         assert!(layers[0].name.starts_with("imagesagevideo-My Photo"));
-        assert!(document_clip_size(&path, &layers).is_ok());
+        assert!(document_clip_size(&path, &layers, 16).is_ok());
         let start = decode(&layer_start_picture(&path, &layers, 0, 32, 16).unwrap());
         assert_eq!(start.dimensions(), (32, 16));
         assert_eq!(start.get_pixel(5, 5).0, [0, 0, 255, 255]);
-        let info = document_info(&path).unwrap();
+        let info = document_info(&path, 16).unwrap();
         assert_eq!((info.width, info.height, info.layers.len()), (64, 32, 1));
         std::fs::remove_file(path).unwrap();
     }

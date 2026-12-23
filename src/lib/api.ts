@@ -74,6 +74,8 @@ export interface Snapshot {
   clipsTotal: number;
 }
 
+export type VideoModel = "wan22" | "sulphur2";
+
 export interface ModelFiles {
   diffusionModel: string;
   highNoiseModel: string;
@@ -96,8 +98,30 @@ export interface LoraPair {
   lowNoiseOff: boolean;
 }
 
+/** One LoRA for Sulphur 2: one file for the LTX-2.3 model, with its strength. */
+export interface SimpleLora {
+  file: string;
+  strength: number;
+  /** The user turned the file off. The file stays in the list, but no clip uses it. */
+  off: boolean;
+}
+
+export interface SulphurFiles {
+  diffusionModel: string;
+  /** The Gemma 3 12B text encoder, as a GGUF file. */
+  textEncoder: string;
+  connectors: string;
+  vae: string;
+  negativePrompt: string;
+  /** Use the distillation LoRA's short schedule (8 steps, CFG 1); false uses the base schedule. */
+  distilled: boolean;
+  loras: SimpleLora[];
+}
+
 export interface Settings {
+  model: VideoModel;
   files: ModelFiles;
+  sulphur: SulphurFiles;
   outputDir: string;
   /** How many 5-second clips each layer's video had in the last job. */
   clipsPerLayer: number;
@@ -111,6 +135,7 @@ export interface SettingsView {
   missing: string[];
   imageSageAvailable: boolean;
   defaultNegativePrompt: string;
+  defaultSulphurNegativePrompt: string;
 }
 
 export interface EngineStatus {
@@ -124,6 +149,13 @@ export interface FoundModels {
   diffusionModel: string | null;
   highNoiseModel: string | null;
   textEncoder: string | null;
+  vae: string | null;
+}
+
+export interface FoundSulphurModels {
+  diffusionModel: string | null;
+  textEncoder: string | null;
+  connectors: string | null;
   vae: string | null;
 }
 
@@ -155,6 +187,7 @@ export const settingsFromImageSage = () => invoke<ModelFiles>("settings_from_ima
 export const engineStatus = () => invoke<EngineStatus>("engine_status");
 export const engineDownload = () => invoke<void>("engine_download");
 export const findModels = (folder: string) => invoke<FoundModels>("find_models", { folder });
+export const findSulphurModels = (folder: string) => invoke<FoundSulphurModels>("find_sulphur_models", { folder });
 export const revealPath = (path: string) => invoke<void>("reveal_path", { path });
 export const playVideo = (path: string) => invoke<void>("play_video", { path });
 /** Renames a document, a photo or a finished video on the disk. The name has no extension; the file keeps its own. Returns the new path. */

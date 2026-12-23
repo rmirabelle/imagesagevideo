@@ -158,6 +158,7 @@ export default function App() {
   const [outputDir, setOutputDir] = useState("");
   const [clipsPerLayer, setClipsPerLayer] = useState(2);
   const [missing, setMissing] = useState<string[]>([]);
+  const [modelName, setModelName] = useState("Wan 2.2");
   const [message, setMessage] = useState<string | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
 
@@ -167,6 +168,7 @@ export default function App() {
   const refreshSettings = useCallback(async () => {
     const view = await settingsGet();
     setMissing(view.missing);
+    setModelName(view.settings.model === "sulphur2" ? "Sulphur 2" : "Wan 2.2");
     return view;
   }, []);
 
@@ -183,7 +185,7 @@ export default function App() {
     for (const path of paths) {
       try {
         const info = await openDocument(path);
-        if (stage && !info.clipWidth) errors.push(`${baseName(path)} is wider or taller than 3:1; Wan 2.2 cannot make a clip of that shape.`);
+        if (stage && !info.clipWidth) errors.push(`${baseName(path)} is wider or taller than 3:1; ${modelName} cannot make a clip of that shape.`);
         else opened.push(info);
       } catch (error) {
         errors.push(`${baseName(path)}: ${String(error)}`);
@@ -209,7 +211,7 @@ export default function App() {
     }
     setOpening(false);
     return opened;
-  }, []);
+  }, [modelName]);
 
   /* Start: the version, an update check, the saved settings, and a job that was not finished when the app closed. */
   useEffect(() => {
@@ -594,7 +596,7 @@ export default function App() {
     : 0;
   const canStart = chosenCount > 0 && missing.length === 0 && (!!job || outputDir.trim() !== "");
   const startHint = !stagedRows.length && !hasRemoved ? "Open Image Sage documents or photos first."
-    : missing.length ? `Choose the Wan 2.2 ${missing.join(", ")} in Settings.`
+    : missing.length ? `Choose the ${modelName} ${missing.join(", ")} in Settings.`
     : !outputDir.trim() ? "Choose the folder for the videos."
     : chosenCount === 0 ? "Choose one layer or more."
     : `Make ${chosenCount} ${chosenCount === 1 ? "video" : "videos"} of ${clipsPerLayer * CLIP_SECONDS} seconds: ${clipsPerLayer} ${clipsPerLayer === 1 ? "clip" : "clips"} for each layer.`;
@@ -673,7 +675,7 @@ export default function App() {
       {missing.length > 0 && (!job || stagedRows.length > 0) && (
         <div className="banner">
           <WarningCircle size={16} weight="fill" />
-          <span>Wan 2.2 is not set up: the {missing.join(", ")} {missing.length === 1 ? "is" : "are"} missing.</span>
+          <span>{modelName} is not set up: the {missing.join(", ")} {missing.length === 1 ? "is" : "are"} missing.</span>
           <button className="link-button" onClick={() => setSettingsOpen(true)}>Open Settings</button>
         </div>
       )}
@@ -693,7 +695,7 @@ export default function App() {
               <div className="empty">
                 <FilmStrip size={44} weight="thin" />
                 <p>Open Image Sage documents or photos.</p>
-                <span>Each layer becomes one Wan 2.2 video, made of 5-second clips. The first clip starts from the layer's picture; each clip after it continues the clip before. Each clip can have its own prompt; a clip without one follows the prompt of the clip before. A photo (PNG, JPEG or WebP) is one layer; you write its prompt here. You can open more files while a job runs.</span>
+                <span>Each layer becomes one {modelName} video, made of 5-second clips. The first clip starts from the layer's picture; each clip after it continues the clip before. Each clip can have its own prompt; a clip without one follows the prompt of the clip before. A photo (PNG, JPEG or WebP) is one layer; you write its prompt here. You can open more files while a job runs.</span>
               </div>
             )}
             {shownRows.map((row, place) => {
@@ -753,6 +755,7 @@ export default function App() {
                         clipPrompts={row.clipPrompts}
                         clipCount={row.clipCount}
                         note={editNote}
+                        modelName={modelName}
                         onRestore={waits && prompts.has(row.key) ? () => setPrompt(row.key, info?.prompt ?? "") : null}
                         onKeep={(text, clipTexts) => keepPrompts(row, text, clipTexts)}
                         onClose={() => setEditing(null)}
@@ -761,7 +764,7 @@ export default function App() {
                       <>
                         <div className="layer-prompt" title={row.prompt}>
                           {ownPrompts.length > 0 && <b>Clip 1</b>}
-                          {row.prompt || "No prompt: Wan 2.2 chooses the motion."}
+                          {row.prompt || `No prompt: ${modelName} chooses the motion.`}
                           {waits && (prompts.has(row.key) || ownPrompts.length > 0) && <em> (changed)</em>}
                         </div>
                         {ownPrompts.map(({ clip, text }) => (
@@ -985,6 +988,7 @@ interface PromptEditorProps {
   clipPrompts: string[];
   clipCount: number;
   note: string;
+  modelName: string;
   /** Gives the layer the file's prompt again; null when the prompt did not change. */
   onRestore: (() => void) | null;
   onKeep: (prompt: string, clipPrompts: string[]) => void;
@@ -997,7 +1001,7 @@ interface PromptEditorProps {
  * clip follow the prompt of the clip before. Enter, or a click out of the
  * boxes, keeps the prompts; Esc cancels. Tab goes to the next box.
  */
-function PromptEditor({ name, prompt, clipPrompts, clipCount, note, onRestore, onKeep, onClose }: PromptEditorProps) {
+function PromptEditor({ name, prompt, clipPrompts, clipCount, note, modelName, onRestore, onKeep, onClose }: PromptEditorProps) {
   const boxes = useRef<HTMLDivElement>(null);
   const ended = useRef(false);
   const count = Math.max(1, clipCount);
@@ -1027,7 +1031,7 @@ function PromptEditor({ name, prompt, clipPrompts, clipCount, note, onRestore, o
               autoFocus={clip === 0}
               spellCheck={false}
               defaultValue={clip === 0 ? prompt : clipPrompts[clip - 1] ?? ""}
-              placeholder={clip === 0 ? "No prompt: Wan 2.2 chooses the motion." : `Empty: the same prompt as clip ${clip}.`}
+              placeholder={clip === 0 ? `No prompt: ${modelName} chooses the motion.` : `Empty: the same prompt as clip ${clip}.`}
               aria-label={count > 1 ? `The prompt of clip ${clip + 1} of ${name}` : `The prompt of ${name}`}
               onFocus={(event) => event.currentTarget.select()}
               onKeyDown={(event) => {
