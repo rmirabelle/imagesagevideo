@@ -75,9 +75,11 @@
   Image Sage's `src-tauri/src/local.rs` (`D:/Code/ImageSage`), with one
   exception: only this app starts the engine with `--offload-to-cpu`, so the
   end of a clip does not run out of GPU memory. Sulphur 2 uses the engine's
-  LTX-2.3 flags (`--llm`, `--embeddings-connectors`), 121 frames at 24 fps,
-  sides that are multiples of 32, and the distilled or base sampling schedule
-  in Settings. It uses Image Sage's installed engine when there is one.
+  LTX-2.3 flags (`--llm`, `--embeddings-connectors`, `--flash-attn off`), 121
+  frames at 24 fps, sides that are multiples of 32, and the distilled or base
+  sampling schedule in Settings. Flash attention stays off for Sulphur 2
+  because the pinned engine gives white LTXAV frames with it. It uses Image
+  Sage's installed engine when there is one.
 - `src-tauri/src/document.rs` only reads `.imagesage` documents (format
   versions 2 and 3). The format belongs to Image Sage; follow its
   `src-tauri/src/document.rs` and `src/editor/document.ts`.

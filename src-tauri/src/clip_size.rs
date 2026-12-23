@@ -6,7 +6,8 @@
  * models.
  */
 /// Wan 2.2 clips have sides that are multiples of 16.
-pub const WAN_SIZE_MULTIPLE: u32 = 16;
+#[cfg(test)]
+const WAN_SIZE_MULTIPLE: u32 = 16;
 /// Sulphur 2 needs sides that are multiples of 32.
 pub const SULPHUR_SIZE_MULTIPLE: u32 = 32;
 const MAX_ASPECT: f64 = 3.0;

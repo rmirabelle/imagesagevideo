@@ -924,6 +924,9 @@ fn server_args(files: &ActiveFiles, port: u16) -> Vec<String> {
                 files.connectors.clone(),
                 "--vae".into(),
                 files.vae.clone(),
+                /* The pinned engine's CUDA flash attention gives LTXAV white frames; the CPU path is correct. */
+                "--flash-attn".into(),
+                "off".into(),
             ]);
         }
     }
@@ -1395,8 +1398,10 @@ mod tests {
         assert!(sulphur.windows(2).any(|pair| pair == ["--llm", "D:\\m\\gemma.gguf"]));
         assert!(sulphur.windows(2).any(|pair| pair == ["--embeddings-connectors", "D:\\m\\connectors.safetensors"]));
         assert!(sulphur.windows(2).any(|pair| pair == ["--vae", "D:\\m\\video_vae.safetensors"]));
+        assert!(sulphur.windows(2).any(|pair| pair == ["--flash-attn", "off"]));
         assert!(sulphur.windows(2).any(|pair| pair == ["--lora-model-dir", "D:\\m\\loras"]));
         assert!(!sulphur.iter().any(|arg| arg == "--high-noise-diffusion-model"));
+        assert!(!wan.iter().any(|arg| arg == "--flash-attn"));
     }
 
     #[test]
